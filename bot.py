@@ -150,18 +150,58 @@ def download_direct(src, out, referer="https://www.tiktok.com/"):
         shutil.copyfileobj(r, f)
 
 
-def tiktok_fallback(url, workdir):
-    """When yt-dlp's TikTok extractor is blocked, ask tikwm for the direct video link."""
-    if "tiktok" not in url:
-        return None
+BROWSER_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def resolve_url(url):
+    """Follow vt./vm. short links to the canonical video URL."""
     try:
-        req = urllib.request.Request(
-            "https://tikwm.com/api/?url=" + urllib.parse.quote(url, safe=""),
-            headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=45) as r:
-            d = json.loads(r.read().decode("utf-8", "replace"))
+        req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return r.geturl() or url
+    except Exception as e:
+        log("resolve failed", e)
+        return url
+
+
+def _get_bytes(url, headers=None, timeout=45):
+    req = urllib.request.Request(url, headers=headers or BROWSER_HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def tiktok_page(url, workdir):
+    """Read the public TikTok page and pull the direct play address out of it."""
+    try:
+        html = _get_bytes(url).decode("utf-8", "replace")
+        m = re.search(r'playAddr":"([^"]+)"', html)
+        if not m:
+            log("page scrape: no playAddr")
+            return None
+        src = m.group(1).replace("\\u002F", "/").replace("\\/", "/")
+        out = os.path.join(workdir, "tt_page.mp4")
+        download_direct(src, out)
+        if os.path.getsize(out) > 1024:
+            log("page scrape ok", os.path.getsize(out))
+            return out
+    except Exception as e:
+        log("page scrape failed", e)
+    return None
+
+
+def tiktok_tikwm(url, workdir, host="https://www.tikwm.com"):
+    try:
+        api = host + "/api/?url=" + urllib.parse.quote(url, safe="")
+        headers = dict(BROWSER_HEADERS)
+        headers["Accept"] = "application/json, text/plain, */*"
+        headers["Referer"] = host + "/"
+        d = json.loads(_get_bytes(api, headers).decode("utf-8", "replace"))
         if d.get("code") != 0:
-            log("tikwm error", d.get("msg"))
+            log("tikwm", host, "code", d.get("code"), d.get("msg"))
             return None
         data = d.get("data") or {}
         src = data.get("hdplay") or data.get("play")
@@ -170,11 +210,45 @@ def tiktok_fallback(url, workdir):
         out = os.path.join(workdir, "tiktok.mp4")
         download_direct(src, out)
         if os.path.getsize(out) > 1024:
-            log("tikwm ok", (data.get("title") or "")[:40], os.path.getsize(out))
+            log("tikwm ok", host, os.path.getsize(out))
             return out
     except Exception as e:
-        log("tiktok fallback failed", e)
+        log("tikwm failed", host, e)
     return None
+
+
+def tiktok_cobalt(url, workdir):
+    for api in ("https://cobalt-api.kwiatekmiki.com", "https://cobalt-backend.canine.tools"):
+        try:
+            body = json.dumps({"url": url}).encode()
+            headers = {"Accept": "application/json", "Content-Type": "application/json",
+                       "User-Agent": UA}
+            d = json.loads(_get_bytes(api + "/", headers).decode("utf-8", "replace"))
+            src = d.get("url") or (d.get("data") or {}).get("url")
+            if not src:
+                log("cobalt no url", api, str(d)[:120])
+                continue
+            out = os.path.join(workdir, "tt_cobalt.mp4")
+            download_direct(src, out)
+            if os.path.getsize(out) > 1024:
+                log("cobalt ok", api, os.path.getsize(out))
+                return out
+        except Exception as e:
+            log("cobalt failed", api, e)
+    return None
+
+
+def tiktok_fallback(url, workdir):
+    """TikTok blocks datacenter IPs on its own API, so try several public routes."""
+    if "tiktok" not in url:
+        return None
+    target = resolve_url(url)
+    log("tiktok target", target[:90])
+    for fn in (tiktok_page, tiktok_tikwm, tiktok_cobalt):
+        path = fn(target, workdir)
+        if path:
+            return path
+    return tiktok_tikwm(target, workdir, "https://tikwm.com")
 
 
 def probe(path):
