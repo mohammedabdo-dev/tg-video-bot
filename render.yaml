@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: tg-video-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN          # the bot token from @BotFather (paste it in the Render dashboard)
+        sync: false
+      - key: ALLOWED_CHAT_IDS   # comma separated Telegram user ids allowed to use the bot
+        value: "6760472471"
+      - key: WEBHOOK_SECRET     # random path so strangers can't post fake updates
+        generateValue: true
