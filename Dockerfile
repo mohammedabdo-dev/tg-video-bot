@@ -1,17 +1,14 @@
 FROM python:3.11-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      ffmpeg ca-certificates \
-      tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
-      poppler-utils fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -U -r /app/requirements.txt
+# yt-dlp changes fast (TikTok/YouTube break it), so always install the newest at build time
+RUN pip install --no-cache-dir -U yt-dlp
 
-COPY bot.py tools_impl.py /app/
+WORKDIR /app
+COPY bot.py /app/bot.py
 
 ENV PYTHONUNBUFFERED=1
 EXPOSE 10000
