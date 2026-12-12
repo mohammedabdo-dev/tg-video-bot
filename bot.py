@@ -120,47 +120,37 @@ def reply(chat_id, text, keyboard=None):
     return api("sendMessage", data)
 
 
-def quality_prompt(key, original_label, best_label):
-    text = ("اختار جودة الفيديو 👇\n\n"
-            f"الأصلية: {original_label}، النسخة الجاهزة من الموقع.\n"
-            f"أعلى جودة: {best_label}، دمج الفيديو والصوت من غير ضغط.")
-    keyboard = {"inline_keyboard": [[
-        {"text": "الأصلية", "callback_data": f"q:original:{key}"},
-        {"text": "أعلى جودة", "callback_data": f"q:highest:{key}"},
-    ]]}
-    return text, keyboard
+def quality_prompt(key, choices):
+    buttons = [{"text": f"{res}p", "callback_data": f"r:{res}:{key}"} for res in choices]
+    return "دي الدقات المتاحة. اختار الدقة اللي عايزها 👇", {
+        "inline_keyboard": [buttons[i:i + 3] for i in range(0, len(buttons), 3)]}
 
 
 def format_plan(info):
     def valid(f):
-        return re.fullmatch(r"[A-Za-z0-9_.-]+", f.get("format_id") or "") is not None
+        return (not f.get("has_drm") and
+                re.fullmatch(r"[A-Za-z0-9_.-]+", f.get("format_id") or "") is not None)
 
     def track(f, name):
         return f.get(name) not in (None, "none")
 
-    def dim(f):
+    formats = [f for f in reversed(info.get("formats") or []) if valid(f)]
+    audio = next((f for f in formats if track(f, "acodec") and not track(f, "vcodec")), None)
+    choices = {}
+    for f in formats:
+        if not track(f, "vcodec"):
+            continue
         w, h = f.get("width") or 0, f.get("height") or 0
-        return min(w, h) if w and h else h
-
-    formats = [f for f in (info.get("formats") or []) if valid(f) and not f.get("has_drm")]
-    original = next((f for f in reversed(formats) if track(f, "acodec") and track(f, "vcodec")), None)
-    parts = info.get("requested_formats") or []
-    if len(parts) == 2 and all(valid(f) and not f.get("has_drm") for f in parts):
-        video, audio = parts
-        if not original:
-            return None, "+".join(f["format_id"] for f in parts), None, None
-        old, new = dim(original), dim(video)
-        old_rate, new_rate = original.get("vbr"), video.get("vbr")
-        rate_up = bool(old_rate and new_rate and original.get("vcodec") == video.get("vcodec") and new_rate > old_rate * 1.1)
-        if (old and new > old) or (old and new == old and rate_up):
-            label = lambda f: quality_label(f.get("width"),f.get("height")) or "دقة الموقع"
-            suffix = (lambda f: f" / {round(f['vbr'])} kbps") if old == new and rate_up else (lambda f: "")
-            return original["format_id"], "+".join(f["format_id"] for f in parts), label(original)+suffix(original), label(video)+suffix(video)
-    if original:
-        return original["format_id"], None, None, None
-    if valid(info):
-        return info["format_id"], None, None, None
-    return None, None, None, None
+        res = min(w, h) if w and h else h
+        if not isinstance(res, int) or not 1 <= res <= 99999 or res in choices:
+            continue
+        if track(f, "acodec"):
+            choices[res] = f["format_id"]
+        elif audio:
+            choices[res] = f["format_id"] + "+" + audio["format_id"]
+        elif not any(track(x, "acodec") for x in formats):
+            choices[res] = f["format_id"]
+    return dict(sorted(choices.items(), reverse=True))
 
 
 def inspect_formats(url):
@@ -172,19 +162,19 @@ def inspect_formats(url):
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=22, check=True)
         return format_plan(json.loads(p.stdout))
     except (ValueError, OSError, subprocess.SubprocessError):
-        return None, None, None, None
+        return {}
 
 
-def show_quality(chat_id, user_id, url, plan):
-    original, best, original_label, best_label = plan
-    if not (original_label and best_label):
+def show_quality(chat_id, user_id, url, choices):
+    if len(choices) < 2:
+        res, selector = next(iter(choices.items()), (None, None))
         try:
-            JOBS.put_nowait((chat_id, url, None, original or best))
+            JOBS.put_nowait((chat_id, url, None, selector))
         except queue.Full:
             reply(chat_id, MSG["busy"])
         else:
-            reply(chat_id, "دي أعلى نسخة متاحة للتنزيل. هبدأ التنزيل." if original or best else
-                  "مقدرتش أأكد إن فيه أكتر من جودة. هجرّب أنزّل النسخة المتاحة.")
+            reply(chat_id, f"المتاح للتنزيل: {res}p بس. بنزّله دلوقتي." if res else
+                  "مقدرتش أعرف الدقات من الموقع. هجرّب أنزّل النسخة المتاحة.")
         return
     key = secrets.token_urlsafe(12)
     now = time.monotonic()
@@ -194,8 +184,8 @@ def show_quality(chat_id, user_id, url, plan):
                 PENDING.pop(k, None)
         if len(PENDING) >= 256:
             PENDING.pop(next(iter(PENDING)))
-        PENDING[key] = (now + CHOICE_TTL, chat_id, user_id, url, original, best)
-    text, keyboard = quality_prompt(key, original_label, best_label)
+        PENDING[key] = (now + CHOICE_TTL, chat_id, user_id, url, choices)
+    text, keyboard = quality_prompt(key, choices)
     if not reply(chat_id, text, keyboard).get("ok"):
         with PENDING_LOCK:
             PENDING.pop(key, None)
@@ -206,19 +196,19 @@ def choose_quality(callback):
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = (callback.get("from") or {}).get("id")
     cb_id = callback.get("id")
-    m = re.fullmatch(r"q:(original|highest):([A-Za-z0-9_-]{16})", callback.get("data") or "")
+    m = re.fullmatch(r"r:([1-9][0-9]{0,4}):([A-Za-z0-9_-]{16})", callback.get("data") or "")
     if not (m and cb_id and chat_id is not None and user_id is not None):
         return
     if ALLOWED and str(chat_id) not in ALLOWED:
         return
-    mode, key = m.groups()
+    resolution, key = int(m[1]), m[2]
     answer = {"callback_query_id": cb_id}
     with PENDING_LOCK:
         item = PENDING.get(key)
-        valid = item and item[0] > time.monotonic() and item[1:3] == (chat_id, user_id)
+        valid = item and item[0] > time.monotonic() and item[1:3] == (chat_id, user_id) and resolution in item[4]
         if valid:
             try:
-                JOBS.put_nowait((chat_id, item[3], None, item[4 if mode == "original" else 5]))
+                JOBS.put_nowait((chat_id, item[3], None, item[4][resolution]))
             except queue.Full:
                 answer["text"] = "فيه تنزيلات كتير دلوقتي. جرّب الزر تاني بعد شوية."
                 valid = False
@@ -227,8 +217,7 @@ def choose_quality(callback):
         elif not answer.get("text"):
             answer["text"] = "الاختيار مش متاح. ابعت اللينك تاني عشان تختار."
     if valid:
-        answer["text"] = ("بنزّل أعلى جودة من الموقع، من غير ضغط أو تكبير."
-                          if mode == "highest" else "بنزّل النسخة الأصلية من غير ضغط.")
+        answer["text"] = f"بنزّل الفيديو بدقة {resolution}p."
     api("answerCallbackQuery", answer)
     if valid and msg.get("message_id") is not None:
         api("editMessageText", {"chat_id": chat_id, "message_id": msg["message_id"],
