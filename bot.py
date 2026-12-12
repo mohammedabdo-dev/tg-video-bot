@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Telegram video downloader bot.
+
+Send it a TikTok / YouTube / Instagram / X link and it sends the video back.
+Rules:
+  * always the best quality the site offers, no re-encoding;
+  * if the file fits Telegram's 50 MB bot upload cap -> send it as a video;
+  * if it is bigger -> keep it on the bot host and send a direct download link
+    (with size and resolution) that stays alive for a couple of hours.
+
+Two run modes:
+  * webhook (PORT set)   - needed on hosts that sleep without inbound traffic (Render, Koyeb)
+  * long polling         - a normal always-on box (VPS, phone with Termux)
+"""
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ALLOWED = {c.strip() for c in os.environ.get("ALLOWED_CHAT_IDS", "").split(",") if c.strip()}
+YTDLP = os.environ.get("YTDLP", shutil.which("yt-dlp") or "yt-dlp")
+FFMPEG = os.environ.get("FFMPEG", shutil.which("ffmpeg") or "ffmpeg")
+FFPROBE = os.environ.get("FFPROBE", shutil.which("ffprobe") or "ffprobe")
+COOKIES = os.environ.get("COOKIES_FILE", "")
+PORT = int(os.environ.get("PORT", "0") or 0)
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "hook")
+BASE_URL = ""  # set in main()/run_webhook()
+
+MAX_UPLOAD = 49 * 1024 * 1024          # Telegram bots can upload 50 MB
+MAX_SOURCE = int(os.environ.get("MAX_SOURCE_MB", "500")) * 1024 * 1024
+LINK_TTL = int(os.environ.get("LINK_TTL_MINUTES", "120")) * 60
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+JOBS = queue.Queue()
+SHARED = {}                 # token -> {"path","expires","size","label"}
+SHARED_LOCK = threading.Lock()
+
+MSG = {
+    "start": ("ابعتلي لينك فيديو (تيك توك / يوتيوب / انستجرام / تويتر) "
+              "وأنا أبعتهولك بأعلى جودة."),
+    "working": "بنزّل الفيديو بأعلى جودة... استنى شوية",
+    "bad_link": "مفيش لينك في الرسالة. ابعت اللينك لوحده.",
+    "denied": "البوت ده مش متاح لك.",
+    "failed": "مقدرتش أنزّل الفيديو ده. جرب لينك تاني، أو تأكد إن الفيديو مش خاص.",
+    "huge": "الفيديو أكبر من الحد اللى أقدر أنزّله (%d ميجا).",
+    "no_link": "الحجم أكبر من سقف تليجرام (٥٠ ميجا) ومفيش رابط متاح على الاستضافة دي.",
+    "busy": "فى فيديو تاني بيتحمّل، دورك جاي.",
+}
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def mb(size):
+    return "%.1f ميجا" % (size / (1024.0 * 1024.0))
+
+
+# ---------------------------------------------------------------- Bot API ----
+
+def api(method, data=None, files=None, timeout=120):
+    """Call a Bot API method. files = {field: (filename, bytes, content_type)}"""
+    url = "https://api.telegram.org/bot%s/%s" % (TOKEN, method)
+    if not files:
+        body = urllib.parse.urlencode(data or {}).encode()
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+    else:
+        boundary = "----tg%o" % int(time.time() * 1000000)
+        chunks = []
+        for k, v in (data or {}).items():
+            chunks.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                           % (boundary, k, v)).encode())
+        for k, (fn, blob, ctype) in files.items():
+            chunks.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+                           "Content-Type: %s\r\n\r\n" % (boundary, k, fn, ctype)).encode())
+            chunks.append(blob)
+            chunks.append(b"\r\n")
+        chunks.append(("--%s--\r\n" % boundary).encode())
+        req = urllib.request.Request(
+            url, data=b"".join(chunks),
+            headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"ok": False, "description": raw[:300]}
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
+
+
+def reply(chat_id, text):
+    return api("sendMessage", {"chat_id": chat_id, "text": text,
+                               "disable_web_page_preview": "true"})
+
+
+# --------------------------------------------------------------- download ----
+
+def download_best(url, workdir):
+    """Best video + best audio, merged without re-encoding. Returns path or None."""
+    out = os.path.join(workdir, "%(extractor)s-%(id)s.%(ext)s")
+    cmd = [YTDLP,
+           "-f", "bv*+ba/b",
+           "--merge-output-format", "mp4",
+           "--no-playlist", "--no-warnings", "--quiet",
+           "--socket-timeout", "25", "--retries", "3",
+           "--max-filesize", str(MAX_SOURCE),
+           "--restrict-filenames", "-o", out,
+           "--print", "after_move:filepath", url]
+    if COOKIES and os.path.exists(COOKIES):
+        cmd[1:1] = ["--cookies", COOKIES]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        log("download timeout", url)
+        return None, "failed"
+    for line in (p.stdout or "").splitlines()[::-1]:
+        line = line.strip()
+        if line and os.path.exists(line):
+            return line, None
+    err = " ".join((p.stderr or "").strip().splitlines()[-2:])
+    log("yt-dlp failed", url, err[:300])
+    if "max-filesize" in err.lower() or "larger than max" in err.lower():
+        return None, "huge"
+    return None, "failed"
+
+
+def download_direct(src, out, referer="https://www.tiktok.com/"):
+    """Plain HTTP download with browser-ish headers (TikTok's CDN 403s bare requests)."""
+    req = urllib.request.Request(src, headers={"User-Agent": UA, "Referer": referer,
+                                              "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=180) as r, open(out, "wb") as f:
+        shutil.copyfileobj(r, f)
+
+
+def tiktok_fallback(url, workdir):
+    """When yt-dlp's TikTok extractor is blocked, ask tikwm for the direct video link."""
+    if "tiktok" not in url:
+        return None
+    try:
+        req = urllib.request.Request(
+            "https://tikwm.com/api/?url=" + urllib.parse.quote(url, safe=""),
+            headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=45) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+        if d.get("code") != 0:
+            log("tikwm error", d.get("msg"))
+            return None
+        data = d.get("data") or {}
+        src = data.get("hdplay") or data.get("play")
+        if not src:
+            return None
+        out = os.path.join(workdir, "tiktok.mp4")
+        download_direct(src, out)
+        if os.path.getsize(out) > 1024:
+            log("tikwm ok", (data.get("title") or "")[:40], os.path.getsize(out))
+            return out
+    except Exception as e:
+        log("tiktok fallback failed", e)
+    return None
+
+
+def probe(path):
+    """(width, height, duration_seconds) via ffprobe; zeros when unknown."""
+    try:
+        p = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "stream=width,height:format=duration",
+                            "-of", "json", path],
+                           capture_output=True, text=True, timeout=60)
+        d = json.loads(p.stdout or "{}")
+        st = (d.get("streams") or [{}])[0]
+        dur = float((d.get("format") or {}).get("duration") or 0)
+        return int(st.get("width") or 0), int(st.get("height") or 0), int(dur)
+    except Exception:
+        return 0, 0, 0
+
+
+def quality_label(width, height):
+    if not height:
+        return ""
+    if width and height:
+        short = min(width, height)
+        return "%dp" % short
+    return "%dp" % height
+
+
+# ------------------------------------------------------------ link serving ---
+
+def serve_link(path, label):
+    """Publish a file at /f/<token> on this host and return the URL (or None)."""
+    if not BASE_URL:
+        return None
+    token = secrets.token_urlsafe(12)
+    share_dir = os.path.join(tempfile.gettempdir(), "tgshare")
+    os.makedirs(share_dir, exist_ok=True)
+    dest = os.path.join(share_dir, token + ".mp4")
+    shutil.move(path, dest)
+    with SHARED_LOCK:
+        SHARED[token] = {"path": dest, "expires": time.time() + LINK_TTL,
+                         "size": os.path.getsize(dest), "label": label}
+    return "%s/f/%s" % (BASE_URL, token)
+
+
+def sweep_shared():
+    while True:
+        time.sleep(120)
+        now = time.time()
+        with SHARED_LOCK:
+            for tok in [t for t, v in SHARED.items() if v["expires"] < now]:
+                info = SHARED.pop(tok, None)
+                if info:
+                    try:
+                        os.remove(info["path"])
+                    except OSError:
+                        pass
+                    log("link expired", tok)
+
+
+# ----------------------------------------------------------------- handler ---
+
+def handle_url(chat_id, url, status_id=None):
+    workdir = tempfile.mkdtemp(prefix="tgdl-")
+    try:
+        path, err = download_best(url, workdir)
+        if not path:
+            path = tiktok_fallback(url, workdir)
+        if not path:
+            reply(chat_id, MSG["huge"] % (MAX_SOURCE // (1024 * 1024))
+                  if err == "huge" else MSG["failed"])
+            return None
+
+        size = os.path.getsize(path)
+        width, height, dur = probe(path)
+        q = quality_label(width, height)
+        facts = "الجودة: %s • الحجم: %s" % (q or "؟", mb(size))
+
+        if size <= MAX_UPLOAD:
+            with open(path, "rb") as f:
+                blob = f.read()
+            res = api("sendVideo",
+                      {"chat_id": chat_id, "supports_streaming": "true",
+                       "caption": facts},
+                      files={"video": ("video.mp4", blob, "video/mp4")},
+                      timeout=900)
+            if res.get("ok"):
+                return (res.get("result") or {}).get("message_id")
+            log("sendVideo failed", res.get("description"))
+            reply(chat_id, MSG["failed"])
+            return None
+
+        # Too big for the Bot API: keep it here and hand over a direct link.
+        link = serve_link(path, "%s %s" % (q, mb(size)))
+        if not link:
+            reply(chat_id, "%s\n%s" % (facts, MSG["no_link"]))
+            return None
+        minutes = LINK_TTL // 60
+        reply(chat_id, "%s (أكبر من سقف تليجرام ٥٠ ميجا)\n\n"
+                       "لينك تحميل مباشر:\n%s\n\n"
+                       "اللينك شغال %d دقيقة." % (facts, link, minutes))
+        return None
+    except Exception as e:
+        log("handle_url error", e)
+        reply(chat_id, MSG["failed"])
+        return None
+    finally:
+        if status_id:
+            api("deleteMessage", {"chat_id": chat_id, "message_id": status_id})
+
+
+def extract_url(text):
+    for tok in (text or "").split():
+        if tok.startswith(("http://", "https://", "www.")):
+            return tok if tok.startswith("http") else "https://" + tok
+    return None
+
+
+def worker():
+    while True:
+        chat_id, url, status_id = JOBS.get()
+        try:
+            handle_url(chat_id, url, status_id)
+        except Exception as e:
+            log("worker error", e)
+        finally:
+            JOBS.task_done()
+
+
+def on_update(update):
+    msg = update.get("message") or update.get("edited_message") or {}
+    if not msg:
+        return
+    chat_id = (msg.get("chat") or {}).get("id")
+    text = msg.get("text") or msg.get("caption") or ""
+    if chat_id is None:
+        return
+    if ALLOWED and str(chat_id) not in ALLOWED:
+        reply(chat_id, MSG["denied"])
+        return
+    if text.startswith("/start") or text.startswith("/help"):
+        reply(chat_id, MSG["start"])
+        return
+    url = extract_url(text)
+    if not url:
+        reply(chat_id, MSG["bad_link"])
+        return
+    r = reply(chat_id, MSG["working"])
+    status_id = (r.get("result") or {}).get("message_id")
+    JOBS.put((chat_id, url, status_id))
+
+
+# ------------------------------------------------------------- transports ----
+
+def run_polling():
+    log("long polling started")
+    offset = None
+    while True:
+        data = {"timeout": 50, "allowed_updates": json.dumps(["message"])}
+        if offset:
+            data["offset"] = offset
+        res = api("getUpdates", data, timeout=70)
+        if not res.get("ok"):
+            log("getUpdates error", res.get("description"))
+            time.sleep(5)
+            continue
+        for upd in res.get("result", []):
+            offset = upd["update_id"] + 1
+            threading.Thread(target=on_update, args=(upd,), daemon=True).start()
+
+
+def run_webhook():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _plain(self, code, body=b"ok"):
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if not self.path.startswith("/" + WEBHOOK_SECRET):
+                return self._plain(404, b"no")
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n)
+            self._plain(200)
+            try:
+                on_update(json.loads(raw.decode()))
+            except Exception as e:
+                log("webhook parse error", e)
+
+        def do_GET(self):
+            if self.path.startswith("/f/"):
+                return self._send_file(self.path[3:].split("?")[0])
+            return self._plain(200, b"bot is alive")
+
+        def _send_file(self, token):
+            with SHARED_LOCK:
+                info = SHARED.get(token)
+            if not info or info["expires"] < time.time() or not os.path.exists(info["path"]):
+                return self._plain(404, b"expired")
+            size = info["size"]
+            start, end = 0, size - 1
+            rng = self.headers.get("Range")
+            partial = False
+            if rng:
+                m = re.match(r"bytes=(\d*)-(\d*)", rng)
+                if m:
+                    if m.group(1):
+                        start = int(m.group(1))
+                    if m.group(2):
+                        end = int(m.group(2))
+                    partial = True
+            end = min(end, size - 1)
+            length = max(0, end - start + 1)
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.send_header("Content-Disposition",
+                             'attachment; filename="video.mp4"')
+            self.end_headers()
+            try:
+                with open(info["path"], "rb") as f:
+                    f.seek(start)
+                    left = length
+                    while left > 0:
+                        chunk = f.read(min(262144, left))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            log("served link", token, "%d bytes" % length)
+
+        def log_message(self, *a):
+            pass
+
+    if BASE_URL:
+        hook = "%s/%s" % (BASE_URL, WEBHOOK_SECRET)
+        res = api("setWebhook", {"url": hook, "allowed_updates": json.dumps(["message"])})
+        log("setWebhook", hook, res.get("ok"), res.get("description", ""))
+    log("webhook server on port", PORT)
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+
+
+def main():
+    global PORT, BASE_URL
+    if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
+        workdir = tempfile.mkdtemp(prefix="tgdl-")
+        path, _err = download_best(sys.argv[2], workdir)
+        path = path or tiktok_fallback(sys.argv[2], workdir)
+        if path:
+            w, h, d = probe(path)
+            print("OK", path, os.path.getsize(path), "bytes", quality_label(w, h), "%ds" % d)
+        else:
+            print("FAILED to download", sys.argv[2])
+        shutil.rmtree(workdir, ignore_errors=True)
+        return
+    if not TOKEN:
+        sys.exit("BOT_TOKEN is not set")
+    BASE_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=sweep_shared, daemon=True).start()
+    if PORT:
+        run_webhook()
+    else:
+        run_polling()
+
+
+if __name__ == "__main__":
+    main()
