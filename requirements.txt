@@ -1,2 +1,10 @@
-# stdlib only - yt-dlp is installed separately (pip or the release binary)
-yt-dlp>=2026.1.1
+yt-dlp
+Pillow
+pypdf
+qrcode
+pillow-heif
+edge-tts
+zxing-cpp
+python-docx
+openpyxl
+reportlab
