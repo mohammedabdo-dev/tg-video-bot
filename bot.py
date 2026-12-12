@@ -12,6 +12,8 @@ Two run modes:
   * webhook (PORT set)   - needed on hosts that sleep without inbound traffic (Render, Koyeb)
   * long polling         - a normal always-on box (VPS, phone with Termux)
 """
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -43,13 +45,17 @@ LINK_TTL = int(os.environ.get("LINK_TTL_MINUTES", "120")) * 60
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-JOBS = queue.Queue()
+JOBS = queue.Queue(maxsize=20)
+PENDING = {}
+PENDING_LOCK = threading.Lock()
+CHOICE_TTL = 15 * 60
+UPDATES = ["message", "callback_query"]
 SHARED = {}                 # token -> {"path","expires","size","label"}
 SHARED_LOCK = threading.Lock()
 
 MSG = {
     "start": ("ابعتلي لينك فيديو (تيك توك / يوتيوب / انستجرام / تويتر) "
-              "وأنا أبعتهولك بأعلى جودة."),
+              "واختار الجودة قبل ما أنزّله."),
     "working": "بنزّل الفيديو بأعلى جودة... استنى شوية",
     "bad_link": "مفيش لينك في الرسالة. ابعت اللينك لوحده.",
     "denied": "البوت ده مش متاح لك.",
@@ -106,9 +112,73 @@ def api(method, data=None, files=None, timeout=120):
         return {"ok": False, "description": str(e)}
 
 
-def reply(chat_id, text):
-    return api("sendMessage", {"chat_id": chat_id, "text": text,
-                               "disable_web_page_preview": "true"})
+def reply(chat_id, text, keyboard=None):
+    data = {"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"}
+    if keyboard is not None:
+        data["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
+    return api("sendMessage", data)
+
+
+def quality_prompt(key):
+    text = ("اختار جودة الفيديو 👇\n\n"
+            "الأصلية: أعلى نسخة متاحة من المصدر، من غير ضغط.\n"
+            "أعلى جودة: نفس النسخة لو الأصلية هي الأعلى. مفيش تكبير مصطنع.")
+    keyboard = {"inline_keyboard": [[
+        {"text": "الأصلية", "callback_data": f"q:original:{key}"},
+        {"text": "أعلى جودة", "callback_data": f"q:highest:{key}"},
+    ]]}
+    return text, keyboard
+
+
+def show_quality(chat_id, user_id, url):
+    key = secrets.token_urlsafe(12)
+    now = time.monotonic()
+    with PENDING_LOCK:
+        for k in list(PENDING):
+            if PENDING[k][0] <= now:
+                PENDING.pop(k, None)
+        if len(PENDING) >= 256:
+            PENDING.pop(next(iter(PENDING)))
+        PENDING[key] = (now + CHOICE_TTL, chat_id, user_id, url)
+    text, keyboard = quality_prompt(key)
+    if not reply(chat_id, text, keyboard).get("ok"):
+        with PENDING_LOCK:
+            PENDING.pop(key, None)
+
+
+def choose_quality(callback):
+    msg = callback.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    user_id = (callback.get("from") or {}).get("id")
+    cb_id = callback.get("id")
+    m = re.fullmatch(r"q:(original|highest):([A-Za-z0-9_-]{16})", callback.get("data") or "")
+    if not (m and cb_id and chat_id is not None and user_id is not None):
+        return
+    if ALLOWED and str(chat_id) not in ALLOWED:
+        return
+    mode, key = m.groups()
+    answer = {"callback_query_id": cb_id}
+    with PENDING_LOCK:
+        item = PENDING.get(key)
+        valid = item and item[0] > time.monotonic() and item[1:3] == (chat_id, user_id)
+        if valid:
+            try:
+                JOBS.put_nowait((chat_id, item[3], None))
+            except queue.Full:
+                answer["text"] = "فيه تنزيلات كتير دلوقتي. جرّب الزر تاني بعد شوية."
+                valid = False
+            else:
+                PENDING.pop(key, None)
+        elif not answer.get("text"):
+            answer["text"] = "الاختيار مش متاح. ابعت اللينك تاني عشان تختار."
+    if valid:
+        answer["text"] = ("الأصلية هي أعلى نسخة متاحة أصلاً. بنزّلها من غير تكبير."
+                          if mode == "highest" else "بنزّل النسخة الأصلية من غير ضغط.")
+    api("answerCallbackQuery", answer)
+    if valid and msg.get("message_id") is not None:
+        api("editMessageText", {"chat_id": chat_id, "message_id": msg["message_id"],
+                                "text": answer["text"], "reply_markup": '{"inline_keyboard":[]}'})
+
 
 
 # --------------------------------------------------------------- download ----
@@ -354,6 +424,7 @@ def handle_url(chat_id, url, status_id=None):
         reply(chat_id, MSG["failed"])
         return None
     finally:
+        shutil.rmtree(workdir, ignore_errors=True)
         if status_id:
             api("deleteMessage", {"chat_id": chat_id, "message_id": status_id})
 
@@ -377,6 +448,9 @@ def worker():
 
 
 def on_update(update):
+    if "callback_query" in update:
+        choose_quality(update["callback_query"])
+        return
     msg = update.get("message") or update.get("edited_message") or {}
     if not msg:
         return
@@ -394,9 +468,8 @@ def on_update(update):
     if not url:
         reply(chat_id, MSG["bad_link"])
         return
-    r = reply(chat_id, MSG["working"])
-    status_id = (r.get("result") or {}).get("message_id")
-    JOBS.put((chat_id, url, status_id))
+    if (msg.get("from") or {}).get("id") is not None:
+        show_quality(chat_id, msg["from"]["id"], url)
 
 
 # ------------------------------------------------------------- transports ----
@@ -405,7 +478,7 @@ def run_polling():
     log("long polling started")
     offset = None
     while True:
-        data = {"timeout": 50, "allowed_updates": json.dumps(["message"])}
+        data = {"timeout": 50, "allowed_updates": json.dumps(UPDATES)}
         if offset:
             data["offset"] = offset
         res = api("getUpdates", data, timeout=70)
@@ -421,6 +494,8 @@ def run_polling():
 def run_webhook():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    webhook_auth = hmac.new(TOKEN.encode(), b"telegram-webhook-auth-v1", hashlib.sha256).hexdigest()
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -432,9 +507,17 @@ def run_webhook():
             self.wfile.write(body)
 
         def do_POST(self):
-            if not self.path.startswith("/" + WEBHOOK_SECRET):
+            supplied = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "").encode()
+            if self.path != "/" + WEBHOOK_SECRET or not hmac.compare_digest(supplied, webhook_auth.encode()):
+                self.close_connection = True
                 return self._plain(404, b"no")
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = 0
+            if not 0 < n <= 131072:
+                self.close_connection = True
+                return self._plain(400, b"bad request")
             raw = self.rfile.read(n)
             self._plain(200)
             try:
@@ -494,7 +577,8 @@ def run_webhook():
 
     if BASE_URL:
         hook = "%s/%s" % (BASE_URL, WEBHOOK_SECRET)
-        res = api("setWebhook", {"url": hook, "allowed_updates": json.dumps(["message"])})
+        res = api("setWebhook", {"url": hook, "allowed_updates": json.dumps(UPDATES),
+                                 "secret_token": webhook_auth})
         log("setWebhook", hook, res.get("ok"), res.get("description", ""))
     log("webhook server on port", PORT)
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
