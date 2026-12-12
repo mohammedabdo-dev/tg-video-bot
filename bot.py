@@ -48,6 +48,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 JOBS = queue.Queue(maxsize=20)
 PENDING = {}
 PENDING_LOCK = threading.Lock()
+INSPECTIONS = threading.BoundedSemaphore(3)
 CHOICE_TTL = 15 * 60
 UPDATES = ["message", "callback_query"]
 SHARED = {}                 # token -> {"path","expires","size","label"}
@@ -119,10 +120,10 @@ def reply(chat_id, text, keyboard=None):
     return api("sendMessage", data)
 
 
-def quality_prompt(key):
+def quality_prompt(key, original_label, best_label):
     text = ("اختار جودة الفيديو 👇\n\n"
-            "الأصلية: أعلى نسخة متاحة من المصدر، من غير ضغط.\n"
-            "أعلى جودة: نفس النسخة لو الأصلية هي الأعلى. مفيش تكبير مصطنع.")
+            f"الأصلية: {original_label}، النسخة الجاهزة من الموقع.\n"
+            f"أعلى جودة: {best_label}، دمج الفيديو والصوت من غير ضغط.")
     keyboard = {"inline_keyboard": [[
         {"text": "الأصلية", "callback_data": f"q:original:{key}"},
         {"text": "أعلى جودة", "callback_data": f"q:highest:{key}"},
@@ -130,7 +131,61 @@ def quality_prompt(key):
     return text, keyboard
 
 
-def show_quality(chat_id, user_id, url):
+def format_plan(info):
+    def valid(f):
+        return re.fullmatch(r"[A-Za-z0-9_.-]+", f.get("format_id") or "") is not None
+
+    def track(f, name):
+        return f.get(name) not in (None, "none")
+
+    def dim(f):
+        w, h = f.get("width") or 0, f.get("height") or 0
+        return min(w, h) if w and h else h
+
+    formats = [f for f in (info.get("formats") or []) if valid(f) and not f.get("has_drm")]
+    original = next((f for f in reversed(formats) if track(f, "acodec") and track(f, "vcodec")), None)
+    parts = info.get("requested_formats") or []
+    if len(parts) == 2 and all(valid(f) and not f.get("has_drm") for f in parts):
+        video, audio = parts
+        if not original:
+            return None, "+".join(f["format_id"] for f in parts), None, None
+        old, new = dim(original), dim(video)
+        old_rate, new_rate = original.get("vbr"), video.get("vbr")
+        rate_up = bool(old_rate and new_rate and original.get("vcodec") == video.get("vcodec") and new_rate > old_rate * 1.1)
+        if (old and new > old) or (old and new == old and rate_up):
+            label = lambda f: quality_label(f.get("width"),f.get("height")) or "دقة الموقع"
+            suffix = (lambda f: f" / {round(f['vbr'])} kbps") if old == new and rate_up else (lambda f: "")
+            return original["format_id"], "+".join(f["format_id"] for f in parts), label(original)+suffix(original), label(video)+suffix(video)
+    if original:
+        return original["format_id"], None, None, None
+    if valid(info):
+        return info["format_id"], None, None, None
+    return None, None, None, None
+
+
+def inspect_formats(url):
+    cmd = [YTDLP, "--ignore-config", "--no-playlist", "--socket-timeout", "10", "--retries", "0",
+           "--skip-download", "--dump-single-json", "-f", "bv+ba/b/bv", "--", url]
+    if COOKIES and os.path.exists(COOKIES):
+        cmd[1:1] = ["--cookies", COOKIES]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=22, check=True)
+        return format_plan(json.loads(p.stdout))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None, None, None, None
+
+
+def show_quality(chat_id, user_id, url, plan):
+    original, best, original_label, best_label = plan
+    if not (original_label and best_label):
+        try:
+            JOBS.put_nowait((chat_id, url, None, original or best))
+        except queue.Full:
+            reply(chat_id, MSG["busy"])
+        else:
+            reply(chat_id, "دي أعلى نسخة متاحة للتنزيل. هبدأ التنزيل." if original or best else
+                  "مقدرتش أأكد إن فيه أكتر من جودة. هجرّب أنزّل النسخة المتاحة.")
+        return
     key = secrets.token_urlsafe(12)
     now = time.monotonic()
     with PENDING_LOCK:
@@ -139,8 +194,8 @@ def show_quality(chat_id, user_id, url):
                 PENDING.pop(k, None)
         if len(PENDING) >= 256:
             PENDING.pop(next(iter(PENDING)))
-        PENDING[key] = (now + CHOICE_TTL, chat_id, user_id, url)
-    text, keyboard = quality_prompt(key)
+        PENDING[key] = (now + CHOICE_TTL, chat_id, user_id, url, original, best)
+    text, keyboard = quality_prompt(key, original_label, best_label)
     if not reply(chat_id, text, keyboard).get("ok"):
         with PENDING_LOCK:
             PENDING.pop(key, None)
@@ -163,7 +218,7 @@ def choose_quality(callback):
         valid = item and item[0] > time.monotonic() and item[1:3] == (chat_id, user_id)
         if valid:
             try:
-                JOBS.put_nowait((chat_id, item[3], None))
+                JOBS.put_nowait((chat_id, item[3], None, item[4 if mode == "original" else 5]))
             except queue.Full:
                 answer["text"] = "فيه تنزيلات كتير دلوقتي. جرّب الزر تاني بعد شوية."
                 valid = False
@@ -172,7 +227,7 @@ def choose_quality(callback):
         elif not answer.get("text"):
             answer["text"] = "الاختيار مش متاح. ابعت اللينك تاني عشان تختار."
     if valid:
-        answer["text"] = ("الأصلية هي أعلى نسخة متاحة أصلاً. بنزّلها من غير تكبير."
+        answer["text"] = ("بنزّل أعلى جودة من الموقع، من غير ضغط أو تكبير."
                           if mode == "highest" else "بنزّل النسخة الأصلية من غير ضغط.")
     api("answerCallbackQuery", answer)
     if valid and msg.get("message_id") is not None:
@@ -183,17 +238,17 @@ def choose_quality(callback):
 
 # --------------------------------------------------------------- download ----
 
-def download_best(url, workdir):
+def download_best(url, workdir, selector=None):
     """Best video + best audio, merged without re-encoding. Returns path or None."""
     out = os.path.join(workdir, "%(extractor)s-%(id)s.%(ext)s")
-    cmd = [YTDLP,
-           "-f", "bv*+ba/b",
-           "--merge-output-format", "mp4",
+    cmd = [YTDLP, "--ignore-config", "--fixup", "never",
+           "-f", selector or "bv*+ba/b",
+           "--merge-output-format", "mp4/mkv",
            "--no-playlist", "--no-warnings", "--quiet",
            "--socket-timeout", "25", "--retries", "3",
            "--max-filesize", str(MAX_SOURCE),
            "--restrict-filenames", "-o", out,
-           "--print", "after_move:filepath", url]
+           "--print", "after_move:filepath", "--", url]
     if COOKIES and os.path.exists(COOKIES):
         cmd[1:1] = ["--cookies", COOKIES]
     try:
@@ -354,7 +409,7 @@ def serve_link(path, label):
     token = secrets.token_urlsafe(12)
     share_dir = os.path.join(tempfile.gettempdir(), "tgshare")
     os.makedirs(share_dir, exist_ok=True)
-    dest = os.path.join(share_dir, token + ".mp4")
+    dest = os.path.join(share_dir, token + os.path.splitext(path)[1])
     shutil.move(path, dest)
     with SHARED_LOCK:
         SHARED[token] = {"path": dest, "expires": time.time() + LINK_TTL,
@@ -379,11 +434,11 @@ def sweep_shared():
 
 # ----------------------------------------------------------------- handler ---
 
-def handle_url(chat_id, url, status_id=None):
+def handle_url(chat_id, url, status_id=None, selector=None):
     workdir = tempfile.mkdtemp(prefix="tgdl-")
     try:
-        path, err = download_best(url, workdir)
-        if not path:
+        path, err = download_best(url, workdir, selector)
+        if not path and not selector:
             path = tiktok_fallback(url, workdir)
         if not path:
             reply(chat_id, MSG["huge"] % (MAX_SOURCE // (1024 * 1024))
@@ -398,11 +453,13 @@ def handle_url(chat_id, url, status_id=None):
         if size <= MAX_UPLOAD:
             with open(path, "rb") as f:
                 blob = f.read()
-            res = api("sendVideo",
-                      {"chat_id": chat_id, "supports_streaming": "true",
-                       "caption": facts},
-                      files={"video": ("video.mp4", blob, "video/mp4")},
-                      timeout=900)
+            ext = os.path.splitext(path)[1].lower()
+            if ext == ".mp4":
+                res = api("sendVideo", {"chat_id": chat_id, "caption": facts},
+                          files={"video": ("video.mp4", blob, "video/mp4")}, timeout=900)
+            else:
+                res = api("sendDocument", {"chat_id": chat_id, "caption": facts},
+                          files={"document": ("video" + ext, blob, "application/octet-stream")}, timeout=900)
             if res.get("ok"):
                 return (res.get("result") or {}).get("message_id")
             log("sendVideo failed", res.get("description"))
@@ -438,9 +495,9 @@ def extract_url(text):
 
 def worker():
     while True:
-        chat_id, url, status_id = JOBS.get()
+        chat_id, url, status_id, selector = JOBS.get()
         try:
-            handle_url(chat_id, url, status_id)
+            handle_url(chat_id, url, status_id, selector)
         except Exception as e:
             log("worker error", e)
         finally:
@@ -469,7 +526,13 @@ def on_update(update):
         reply(chat_id, MSG["bad_link"])
         return
     if (msg.get("from") or {}).get("id") is not None:
-        show_quality(chat_id, msg["from"]["id"], url)
+        if not INSPECTIONS.acquire(blocking=False):
+            reply(chat_id, MSG["busy"])
+            return
+        try:
+            show_quality(chat_id, msg["from"]["id"], url, inspect_formats(url))
+        finally:
+            INSPECTIONS.release()
 
 
 # ------------------------------------------------------------- transports ----
@@ -550,13 +613,13 @@ def run_webhook():
             end = min(end, size - 1)
             length = max(0, end - start + 1)
             self.send_response(206 if partial else 200)
-            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(length))
             self.send_header("Accept-Ranges", "bytes")
             if partial:
                 self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
             self.send_header("Content-Disposition",
-                             'attachment; filename="video.mp4"')
+                             f'attachment; filename="video{os.path.splitext(info["path"])[1]}"' )
             self.end_headers()
             try:
                 with open(info["path"], "rb") as f:
