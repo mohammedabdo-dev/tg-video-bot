@@ -1,0 +1,2 @@
+# stdlib only - yt-dlp is installed separately (pip or the release binary)
+yt-dlp>=2026.1.1
