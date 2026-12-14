@@ -55,8 +55,9 @@ SHARED = {}                 # token -> {"path","expires","size","label"}
 SHARED_LOCK = threading.Lock()
 
 MSG = {
-    "start": ("ابعتلي لينك فيديو (تيك توك / يوتيوب / انستجرام / تويتر) "
-              "واختار الجودة قبل ما أنزّله."),
+    "start": ("ابعتلي لينك فيديو من يوتيوب أو تيك توك، "
+              "واختار الجودة قبل ما أنزّله.\n\n"
+              "انستجرام وإكس: مش متاحين دلوقتي."),
     "working": "بنزّل الفيديو بأعلى جودة... استنى شوية",
     "bad_link": "مفيش لينك في الرسالة. ابعت اللينك لوحده.",
     "denied": "البوت ده مش متاح لك.",
@@ -65,6 +66,31 @@ MSG = {
     "no_link": "الحجم أكبر من سقف تليجرام (٥٠ ميجا) ومفيش رابط متاح على الاستضافة دي.",
     "busy": "فى فيديو تاني بيتحمّل، دورك جاي.",
 }
+
+
+HOME_KB = {"keyboard": [[{"text": "ابدأ"}]],
+           "resize_keyboard": True, "is_persistent": True}
+HOME_WORDS = {"ابدأ", "start", "/start", "ابدأ من الأول"}
+
+SEEN = set()
+SEEN_ORDER = []
+SEEN_LOCK = threading.Lock()
+
+
+def fresh_update(update):
+    """Telegram re-delivers an update when a reply is slow; drop the repeats."""
+    uid = update.get("update_id")
+    if uid is None:
+        return True
+    with SEEN_LOCK:
+        if uid in SEEN:
+            log("duplicate update", uid)
+            return False
+        SEEN.add(uid)
+        SEEN_ORDER.append(uid)
+        if len(SEEN_ORDER) > 512:
+            SEEN.discard(SEEN_ORDER.pop(0))
+    return True
 
 
 def log(*a):
@@ -186,6 +212,7 @@ def show_quality(chat_id, user_id, url, choices):
             PENDING.pop(next(iter(PENDING)))
         PENDING[key] = (now + CHOICE_TTL, chat_id, user_id, url, choices)
     text, keyboard = quality_prompt(key, choices)
+    log("quality prompt", url[:80], sorted(choices, reverse=True))
     if not reply(chat_id, text, keyboard).get("ok"):
         with PENDING_LOCK:
             PENDING.pop(key, None)
@@ -450,6 +477,7 @@ def handle_url(chat_id, url, status_id=None, selector=None):
                 res = api("sendDocument", {"chat_id": chat_id, "caption": facts},
                           files={"document": ("video" + ext, blob, "application/octet-stream")}, timeout=900)
             if res.get("ok"):
+                log("sent", url[:80], q, mb(size))
                 return (res.get("result") or {}).get("message_id")
             log("sendVideo failed", res.get("description"))
             reply(chat_id, MSG["failed"])
@@ -494,6 +522,8 @@ def worker():
 
 
 def on_update(update):
+    if not fresh_update(update):
+        return
     if "callback_query" in update:
         choose_quality(update["callback_query"])
         return
@@ -507,8 +537,9 @@ def on_update(update):
     if ALLOWED and str(chat_id) not in ALLOWED:
         reply(chat_id, MSG["denied"])
         return
-    if text.startswith("/start") or text.startswith("/help"):
-        reply(chat_id, MSG["start"])
+    if (text.startswith("/start") or text.startswith("/help")
+            or text.strip().lower() in HOME_WORDS):
+        reply(chat_id, MSG["start"], HOME_KB)
         return
     url = extract_url(text)
     if not url:
