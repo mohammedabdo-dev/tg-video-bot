@@ -48,6 +48,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 MAX_UP_INPUT = int(os.environ.get("MAX_UP_MB", "20")) * 1024 * 1024   # Bot API getFile cap
 MAX_UP_SECONDS = int(os.environ.get("MAX_UP_SECONDS", "40"))
 UP_CRF = int(os.environ.get("UP_CRF", "18"))
+CLEAN_BPP = float(os.environ.get("UP_CLEAN_BPP", "0.10"))
 UP_PRESET = os.environ.get("UP_PRESET", "veryfast")
 UP_DEADLINE = int(os.environ.get("UP_DEADLINE_SECONDS", "900"))
 
@@ -86,8 +87,9 @@ MSG = {
     "up_failed": "مقدرتش أحسّن الفيديو ده. جرّب ملف تاني أو أصغر.",
     "up_busy": "فيه فيديو بيتعمل دلوقتي. استنى يخلص وجرّب تاني.",
     "up_hint": "لو عايز أرفع جودة الفيديو ده: اضغط «علي جودة فيديو» الأول وبعدين ابعته.",
-    "up_same": "الفيديو كان %s أصلاً، فمش كبّرت — نضّفت الوضوح بس.",
-    "up_done": "دقة الفيديو: %s (كانت %s) • الحجم: %s",
+    "up_grew": "رفعت الدقة من %s لـ%s • الحجم: %s",
+    "up_enh": "الفيديو كان %s بالفعل، فنقّيته وحسّنت الحدة واللون • الحجم: %s",
+    "up_clean": "الفيديو ده نضيف أصلاً، مفيش حاجة أضيفها.",
     "up_file_btn": ("لو عايز الملف زي ما هو بالظبط: تليجرام بيعيد ضغط الفيديو اللي فوق، "
                     "والملف مش بيتضغط."),
     "up_file_sent": "اتبعت كملف ✅",
@@ -452,11 +454,13 @@ def quality_label(width, height):
 # not recompress it. It improves clarity, it cannot invent missing detail.
 
 def probe_info(path):
-    """Width, height, duration and audio facts via ffprobe."""
-    out = {"width": 0, "height": 0, "duration": 0.0, "has_audio": False, "acodec": ""}
+    """Width, height, duration, fps, bitrate and audio facts via ffprobe."""
+    out = {"width": 0, "height": 0, "duration": 0.0, "has_audio": False,
+           "acodec": "", "fps": 0.0, "bitrate": 0, "bpp": 0.0}
     try:
         p = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
-                            "stream=codec_type,codec_name,width,height:format=duration",
+                            "stream=codec_type,codec_name,width,height,avg_frame_rate"
+                            ":format=duration,bit_rate",
                             "-of", "json", path],
                            capture_output=True, text=True, timeout=60)
         d = json.loads(p.stdout or "{}")
@@ -467,13 +471,33 @@ def probe_info(path):
         if kind == "video" and not out["width"]:
             out["width"] = int(st.get("width") or 0)
             out["height"] = int(st.get("height") or 0)
+            rate = st.get("avg_frame_rate") or ""
+            try:
+                num, _, den = rate.partition("/")
+                out["fps"] = float(num) / float(den or 1) if float(den or 1) else 0.0
+            except (TypeError, ValueError):
+                out["fps"] = 0.0
         elif kind == "audio":
             out["has_audio"] = True
             out["acodec"] = (st.get("codec_name") or "").lower()
+    fmt = d.get("format") or {}
     try:
-        out["duration"] = float((d.get("format") or {}).get("duration") or 0)
+        out["duration"] = float(fmt.get("duration") or 0)
     except (TypeError, ValueError):
         pass
+    try:
+        out["bitrate"] = int(fmt.get("bit_rate") or 0)
+    except (TypeError, ValueError):
+        out["bitrate"] = 0
+    if not out["bitrate"]:
+        try:
+            size = os.path.getsize(path)
+            if out["duration"]:
+                out["bitrate"] = int(size * 8 / out["duration"])
+        except OSError:
+            pass
+    if out["width"] and out["height"] and out["bitrate"]:
+        out["bpp"] = out["bitrate"] / (out["width"] * out["height"] * (out["fps"] or 30.0))
     return out
 
 
@@ -494,12 +518,36 @@ def upscale_plan(info, target):
     return ",".join(filters), grew
 
 
+def enhance_chain(info):
+    """Clean-up chain for a source that is already at or above the target."""
+    parts = ["hqdn3d=1.5:1.5:6:6"]
+    if info.get("bpp") and info["bpp"] < 0.06:
+        parts.append("deblock=filter=weak:block=8")
+    parts.append("unsharp=5:5:0.8:5:5:0.0")
+    parts.append("eq=contrast=1.04:saturation=1.06:brightness=0.01")
+    parts.append("format=yuv420p")
+    return ",".join(parts)
+
+
 def upscale_file(src, dst, target, duration, progress=None):
     """Re-encode src at the target short side. Returns (ok, reason)."""
     info = probe_info(src)
     if not info["width"] or not info["height"]:
         return False, "no video stream"
     chain, _grew = upscale_plan(info, target)
+    return encode_with_chain(src, dst, chain, info, duration, progress)
+
+
+def enhance_file(src, dst, duration, progress=None):
+    """Re-encode src with the clean-up chain, same size. Returns (ok, reason)."""
+    info = probe_info(src)
+    if not info["width"] or not info["height"]:
+        return False, "no video stream"
+    return encode_with_chain(src, dst, enhance_chain(info), info, duration, progress)
+
+
+def encode_with_chain(src, dst, chain, info, duration, progress=None):
+    """Run ffmpeg with a given filter chain. Returns (ok, reason)."""
     if info["has_audio"]:
         audio = (["-c:a", "copy"] if info["acodec"] in ("aac", "mp3")
                  else ["-c:a", "aac", "-b:a", "192k"])
@@ -764,8 +812,16 @@ def handle_upscale(chat_id, media, target, status_id=None):
         if dur > cap:
             reply(chat_id, MSG["up_long"] % (dur, cap))
             return
+        short = min(info["width"], info["height"]) if info["width"] and info["height"] else 0
         before = quality_label(info["width"], info["height"]) or "؟"
-        _chain, grew = upscale_plan(info, target)
+        if target > short:
+            mode = "upscale"
+        elif info["bpp"] and info["bpp"] >= CLEAN_BPP:
+            log("already clean", chat_id, before, "bpp=%.3f" % info["bpp"])
+            reply(chat_id, MSG["up_clean"])
+            return
+        else:
+            mode = "enhance"
         dst = os.path.join(workdir, "out.mp4")
         last = [0.0]
 
@@ -775,18 +831,21 @@ def handle_upscale(chat_id, media, target, status_id=None):
                 last[0] = now
                 set_status("بشتغل على الفيديو… %d%%" % pct)
 
-        ok, why = upscale_file(src, dst, target, dur, on_progress)
+        if mode == "upscale":
+            ok, why = upscale_file(src, dst, target, dur, on_progress)
+        else:
+            ok, why = enhance_file(src, dst, dur, on_progress)
         if not ok:
-            log("upscale gave up", chat_id, why)
+            log("upscale gave up", chat_id, mode, why)
             reply(chat_id, MSG["up_failed"])
             return
         out_size = os.path.getsize(dst)
         w2, h2, _d = probe(dst)
         after = quality_label(w2, h2) or "%dp" % target
-        lines = [MSG["up_done"] % (after, before, mb(out_size))]
-        if not grew:
-            lines.append(MSG["up_same"] % before)
-        lines.append(MSG["up_honest"])
+        if mode == "upscale":
+            lines = [MSG["up_grew"] % (before, after, mb(out_size)), MSG["up_honest"]]
+        else:
+            lines = [MSG["up_enh"] % (before, mb(out_size))]
         caption = "\n".join(lines)
         if out_size <= MAX_UPLOAD:
             with open(dst, "rb") as f:
