@@ -45,9 +45,19 @@ LINK_TTL = int(os.environ.get("LINK_TTL_MINUTES", "120")) * 60
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
+MAX_UP_INPUT = int(os.environ.get("MAX_UP_MB", "20")) * 1024 * 1024   # Bot API getFile cap
+MAX_UP_SECONDS = int(os.environ.get("MAX_UP_SECONDS", "40"))
+UP_CRF = int(os.environ.get("UP_CRF", "18"))
+UP_PRESET = os.environ.get("UP_PRESET", "veryfast")
+UP_DEADLINE = int(os.environ.get("UP_DEADLINE_SECONDS", "900"))
+
 JOBS = queue.Queue(maxsize=20)
+UPJOBS = queue.Queue(maxsize=3)
 PENDING = {}
 PENDING_LOCK = threading.Lock()
+UPMODE = {}                 # chat_id -> expiry: he tapped "علي جودة فيديو"
+UPPICK = {}                 # key -> (expiry, chat_id, user_id, media)
+UPMODE_LOCK = threading.Lock()
 INSPECTIONS = threading.BoundedSemaphore(3)
 CHOICE_TTL = 15 * 60
 UPDATES = ["message", "callback_query"]
@@ -56,7 +66,8 @@ SHARED_LOCK = threading.Lock()
 
 MSG = {
     "start": ("ابعتلي لينك فيديو من يوتيوب، تيك توك، انستجرام أو فيسبوك، "
-              "واختار الجودة قبل ما أنزّله."),
+              "واختار الجودة قبل ما أنزّله.\n"
+              "ولو عندك فيديو وعايز ترفع دقته: اضغط «علي جودة فيديو»."),
     "working": "بنزّل الفيديو بأعلى جودة... استنى شوية",
     "bad_link": "مفيش لينك في الرسالة. ابعت اللينك لوحده.",
     "denied": "البوت ده مش متاح لك.",
@@ -64,12 +75,26 @@ MSG = {
     "huge": "الفيديو أكبر من الحد اللى أقدر أنزّله (%d ميجا).",
     "no_link": "الحجم أكبر من سقف تليجرام (٥٠ ميجا) ومفيش رابط متاح على الاستضافة دي.",
     "busy": "فى فيديو تاني بيتحمّل، دورك جاي.",
+    "up_ask": ("ابعت الفيديو نفسه (مش لينك) وأنا أرفع دقته لـ1080p أو 2K.\n"
+               "الحد عندي: %d ميجا و%d ثانية — السيرفر المجانى بطيء."),
+    "up_choice": "اختار الدقة اللي عايزها 👇",
+    "up_working": "بشتغل على الفيديو… استنى شوية",
+    "up_big": "الفيديو %s، وتليجرام مش بيسمحلي أنزّل أكتر من %d ميجا. ابعت نسخة أصغر أو قسّمه.",
+    "up_long": "الفيديو %d ثانية وأنا أقدر أشتغل على %d ثانية بس. قصّره وابعته تاني.",
+    "up_failed": "مقدرتش أحسّن الفيديو ده. جرّب ملف تاني أو أصغر.",
+    "up_busy": "فيه فيديو بيتعمل دلوقتي. استنى يخلص وجرّب تاني.",
+    "up_hint": "لو عايز أرفع جودة الفيديو ده: اضغط «علي جودة فيديو» الأول وبعدين ابعته.",
+    "up_same": "الفيديو كان %s أصلاً، فمش كبّرت — نضّفت الوضوح بس.",
+    "up_done": "دقة الفيديو: %s (كانت %s) • الحجم: %s",
+    "up_honest": ("ده بيرفع الدقة والوضوح بس — مش بيرجع تفاصيل مش موجودة "
+                  "في الفيديو الأصلي."),
 }
 
 
-HOME_KB = {"keyboard": [[{"text": "ابدأ"}]],
+HOME_KB = {"keyboard": [[{"text": "تحميل فيديو"}], [{"text": "علي جودة فيديو"}]],
            "resize_keyboard": True, "is_persistent": True}
-HOME_WORDS = {"ابدأ", "start", "/start", "ابدأ من الأول"}
+HOME_WORDS = {"ابدأ", "start", "/start", "ابدأ من الأول", "تحميل فيديو"}
+UP_WORDS = {"علي جودة فيديو", "على جودة فيديو", "جودة فيديو"}
 
 SEEN = set()
 SEEN_ORDER = []
@@ -415,6 +440,300 @@ def quality_label(width, height):
     return "%dp" % height
 
 
+# -------------------------------------------------------------- upscaling ----
+# He sends a video, the bot raises its resolution (1080p or 2K) with lanczos +
+# a light unsharp pass and sends the file back as a document so Telegram does
+# not recompress it. It improves clarity, it cannot invent missing detail.
+
+def probe_info(path):
+    """Width, height, duration and audio facts via ffprobe."""
+    out = {"width": 0, "height": 0, "duration": 0.0, "has_audio": False, "acodec": ""}
+    try:
+        p = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
+                            "stream=codec_type,codec_name,width,height:format=duration",
+                            "-of", "json", path],
+                           capture_output=True, text=True, timeout=60)
+        d = json.loads(p.stdout or "{}")
+    except Exception:
+        return out
+    for st in d.get("streams") or []:
+        kind = st.get("codec_type")
+        if kind == "video" and not out["width"]:
+            out["width"] = int(st.get("width") or 0)
+            out["height"] = int(st.get("height") or 0)
+        elif kind == "audio":
+            out["has_audio"] = True
+            out["acodec"] = (st.get("codec_name") or "").lower()
+    try:
+        out["duration"] = float((d.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def upscale_plan(info, target):
+    """Filter chain for a target short side, and whether it really upscales."""
+    w, h = info["width"], info["height"]
+    short = min(w, h) if w and h else 0
+    filters = []
+    grew = False
+    if short and target and short < target:
+        factor = target / float(short)
+        nw = max(2, int(round(w * factor / 2.0)) * 2)
+        nh = max(2, int(round(h * factor / 2.0)) * 2)
+        filters.append("scale=%d:%d:flags=lanczos" % (nw, nh))
+        grew = True
+    filters.append("unsharp=5:5:0.7:5:5:0.0")
+    filters.append("format=yuv420p")
+    return ",".join(filters), grew
+
+
+def upscale_file(src, dst, target, duration, progress=None):
+    """Re-encode src at the target short side. Returns (ok, reason)."""
+    info = probe_info(src)
+    if not info["width"] or not info["height"]:
+        return False, "no video stream"
+    chain, _grew = upscale_plan(info, target)
+    if info["has_audio"]:
+        audio = (["-c:a", "copy"] if info["acodec"] in ("aac", "mp3")
+                 else ["-c:a", "aac", "-b:a", "192k"])
+    else:
+        audio = ["-an"]
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-i", src,
+           "-vf", chain,
+           "-c:v", "libx264", "-preset", UP_PRESET, "-crf", str(UP_CRF),
+           "-profile:v", "high", "-pix_fmt", "yuv420p", "-threads", "2",
+           ] + audio + ["-movflags", "+faststart", "-max_muxing_queue_size", "1024",
+                        "-progress", "pipe:1", "-nostats", dst]
+    errlog = dst + ".log"
+    started = time.time()
+    with open(errlog, "w") as errf:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True)
+        try:
+            for line in p.stdout:
+                line = line.strip()
+                if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                    try:
+                        us = int(line.split("=", 1)[1])
+                    except ValueError:
+                        continue
+                    if duration and progress:
+                        progress(max(0, min(99, int(us / (duration * 1000000.0) * 100))))
+                elif line == "progress=end" and progress:
+                    progress(100)
+                if time.time() - started > UP_DEADLINE:
+                    p.kill()
+                    return False, "timeout"
+            rc = p.wait(timeout=60)
+        except Exception as e:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            log("ffmpeg error", e)
+            return False, str(e)
+    if rc != 0:
+        try:
+            with open(errlog) as f:
+                tail = f.read()[-400:]
+        except OSError:
+            tail = ""
+        log("upscale failed rc=%s" % rc, " ".join(tail.split())[:400])
+        return False, "ffmpeg rc %s" % rc
+    if not os.path.exists(dst) or os.path.getsize(dst) < 1024:
+        return False, "empty output"
+    return True, None
+
+
+def tg_download(file_id, dest, max_bytes=None):
+    """Pull a Telegram file down (bots may download up to 20 MB). (ok, reason)."""
+    cap = max_bytes or MAX_UP_INPUT
+    res = api("getFile", {"file_id": file_id})
+    path = (res.get("result") or {}).get("file_path") if res.get("ok") else None
+    if not path:
+        log("getFile failed", res.get("description"))
+        return False, "getFile"
+    url = "https://api.telegram.org/file/bot%s/%s" % (TOKEN, path)
+    total = 0
+    try:
+        with urllib.request.urlopen(url, timeout=180) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(262144)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    return False, "big"
+                f.write(chunk)
+    except Exception as e:
+        log("file download failed", e)
+        return False, "network"
+    return (True, None) if total > 1024 else (False, "empty")
+
+
+def ask_upscale(chat_id, user_id, media):
+    key = secrets.token_urlsafe(12)
+    now = time.monotonic()
+    with UPMODE_LOCK:
+        for k in list(UPPICK):
+            if UPPICK[k][0] <= now:
+                UPPICK.pop(k, None)
+        if len(UPPICK) >= 128:
+            UPPICK.pop(next(iter(UPPICK)))
+        UPPICK[key] = (now + CHOICE_TTL, chat_id, user_id, media)
+    text = MSG["up_choice"]
+    dur = int(media.get("duration") or 0)
+    if dur:
+        text += "\nالفيديو %d ثانية." % dur
+    keyboard = {"inline_keyboard": [[
+        {"text": "1080p", "callback_data": "u:1080:" + key},
+        {"text": "2K", "callback_data": "u:1440:" + key}]]}
+    if not reply(chat_id, text, keyboard).get("ok"):
+        with UPMODE_LOCK:
+            UPPICK.pop(key, None)
+
+
+def handle_video(chat_id, user_id, media):
+    """A video arrived: offer the upscale when he asked for it."""
+    with UPMODE_LOCK:
+        expiry = UPMODE.pop(chat_id, 0)
+    if not (expiry and expiry > time.monotonic() and user_id is not None):
+        reply(chat_id, MSG["up_hint"], HOME_KB)
+        return
+    size = int(media.get("file_size") or 0)
+    if size > MAX_UP_INPUT:
+        with UPMODE_LOCK:
+            UPMODE[chat_id] = time.monotonic() + CHOICE_TTL
+        reply(chat_id, MSG["up_big"] % (mb(size), MAX_UP_INPUT // (1024 * 1024)))
+        return
+    if UPJOBS.full():
+        reply(chat_id, MSG["up_busy"])
+        return
+    dur = int(media.get("duration") or 0)
+    if dur > MAX_UP_SECONDS:
+        with UPMODE_LOCK:
+            UPMODE[chat_id] = time.monotonic() + CHOICE_TTL
+        reply(chat_id, MSG["up_long"] % (dur, MAX_UP_SECONDS))
+        return
+    ask_upscale(chat_id, user_id, media)
+
+
+def choose_upscale(callback):
+    msg = callback.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    user_id = (callback.get("from") or {}).get("id")
+    cb_id = callback.get("id")
+    m = re.fullmatch(r"u:([0-9]{3,4}):([A-Za-z0-9_-]{16})", callback.get("data") or "")
+    if not (m and cb_id and chat_id is not None and user_id is not None):
+        return
+    if ALLOWED and str(chat_id) not in ALLOWED:
+        return
+    target, key = int(m[1]), m[2]
+    answer = {"callback_query_id": cb_id}
+    media = None
+    with UPMODE_LOCK:
+        item = UPPICK.get(key)
+        if item and item[0] > time.monotonic() and item[1:3] == (chat_id, user_id):
+            UPPICK.pop(key, None)
+            media = item[3]
+    if media is None:
+        answer["text"] = "الاختيار مش متاح. ابعت الفيديو تاني."
+        api("answerCallbackQuery", answer)
+        return
+    try:
+        UPJOBS.put_nowait((chat_id, media, target, msg.get("message_id")))
+    except queue.Full:
+        answer["text"] = MSG["up_busy"]
+        api("answerCallbackQuery", answer)
+        return
+    answer["text"] = "ماشي، %dp." % target
+    api("answerCallbackQuery", answer)
+    if msg.get("message_id") is not None:
+        api("editMessageText", {"chat_id": chat_id, "message_id": msg["message_id"],
+                                "text": MSG["up_working"],
+                                "reply_markup": '{"inline_keyboard":[]}'})
+
+
+def handle_upscale(chat_id, media, target, status_id=None):
+    workdir = tempfile.mkdtemp(prefix="tgup-")
+    status = status_id
+
+    def set_status(text):
+        nonlocal status
+        if status:
+            if api("editMessageText", {"chat_id": chat_id, "message_id": status,
+                                       "text": text}).get("ok"):
+                return
+        status = (reply(chat_id, text).get("result") or {}).get("message_id")
+
+    try:
+        set_status(MSG["up_working"])
+        src = os.path.join(workdir, "in.mp4")
+        ok, why = tg_download(media["file_id"], src)
+        if not ok:
+            if why == "big":
+                reply(chat_id, MSG["up_big"] % (mb(int(media.get("file_size") or MAX_UP_INPUT)),
+                                                 MAX_UP_INPUT // (1024 * 1024)))
+            else:
+                reply(chat_id, MSG["up_failed"])
+            return
+        info = probe_info(src)
+        dur = int(info["duration"] or media.get("duration") or 0)
+        cap = MAX_UP_SECONDS if target <= 1080 else max(10, MAX_UP_SECONDS // 2)
+        if dur > cap:
+            reply(chat_id, MSG["up_long"] % (dur, cap))
+            return
+        before = quality_label(info["width"], info["height"]) or "؟"
+        _chain, grew = upscale_plan(info, target)
+        dst = os.path.join(workdir, "out.mp4")
+        last = [0.0]
+
+        def on_progress(pct):
+            now = time.time()
+            if pct >= 100 or now - last[0] >= 12:
+                last[0] = now
+                set_status("بشتغل على الفيديو… %d%%" % pct)
+
+        ok, why = upscale_file(src, dst, target, dur, on_progress)
+        if not ok:
+            log("upscale gave up", chat_id, why)
+            reply(chat_id, MSG["up_failed"])
+            return
+        out_size = os.path.getsize(dst)
+        w2, h2, _d = probe(dst)
+        after = quality_label(w2, h2) or "%dp" % target
+        lines = [MSG["up_done"] % (after, before, mb(out_size))]
+        if not grew:
+            lines.append(MSG["up_same"] % before)
+        lines.append(MSG["up_honest"])
+        caption = "\n".join(lines)
+        if out_size <= MAX_UPLOAD:
+            with open(dst, "rb") as f:
+                blob = f.read()
+            res = api("sendDocument", {"chat_id": chat_id, "caption": caption},
+                      files={"document": ("video-%s.mp4" % after, blob, "video/mp4")},
+                      timeout=900)
+            if res.get("ok"):
+                log("upscaled", chat_id, before, "->", after, mb(out_size))
+            else:
+                log("sendDocument failed", res.get("description"))
+                reply(chat_id, MSG["up_failed"])
+        else:
+            link = serve_link(dst, "%s %s" % (after, mb(out_size)))
+            if link:
+                reply(chat_id, "%s\n\nلينك تحميل مباشر:\n%s\n\nاللينك شغال %d دقيقة."
+                      % (caption, link, LINK_TTL // 60))
+            else:
+                reply(chat_id, "%s\n%s" % (caption, MSG["no_link"]))
+    except Exception as e:
+        log("handle_upscale error", e)
+        reply(chat_id, MSG["up_failed"])
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+        if status:
+            api("deleteMessage", {"chat_id": chat_id, "message_id": status})
+
+
 # ------------------------------------------------------------ link serving ---
 
 def serve_link(path, label):
@@ -520,11 +839,26 @@ def worker():
             JOBS.task_done()
 
 
+def up_worker():
+    while True:
+        chat_id, media, target, status_id = UPJOBS.get()
+        try:
+            handle_upscale(chat_id, media, target, status_id)
+        except Exception as e:
+            log("up_worker error", e)
+        finally:
+            UPJOBS.task_done()
+
+
 def on_update(update):
     if not fresh_update(update):
         return
     if "callback_query" in update:
-        choose_quality(update["callback_query"])
+        cb = update["callback_query"]
+        if (cb.get("data") or "").startswith("u:"):
+            choose_upscale(cb)
+        else:
+            choose_quality(cb)
         return
     msg = update.get("message") or update.get("edited_message") or {}
     if not msg:
@@ -536,9 +870,22 @@ def on_update(update):
     if ALLOWED and str(chat_id) not in ALLOWED:
         reply(chat_id, MSG["denied"])
         return
+    if text.strip().lower() in UP_WORDS:
+        with UPMODE_LOCK:
+            UPMODE[chat_id] = time.monotonic() + CHOICE_TTL
+        reply(chat_id, MSG["up_ask"] % (MAX_UP_INPUT // (1024 * 1024), MAX_UP_SECONDS), HOME_KB)
+        return
     if (text.startswith("/start") or text.startswith("/help")
             or text.strip().lower() in HOME_WORDS):
         reply(chat_id, MSG["start"], HOME_KB)
+        return
+    media = msg.get("video") or None
+    if media is None:
+        doc = msg.get("document") or {}
+        if (doc.get("mime_type") or "").startswith("video/"):
+            media = doc
+    if media:
+        handle_video(chat_id, (msg.get("from") or {}).get("id"), media)
         return
     url = extract_url(text)
     if not url:
@@ -668,6 +1015,21 @@ def run_webhook():
 
 def main():
     global PORT, BASE_URL
+    if len(sys.argv) > 3 and sys.argv[1] == "--upscale-test":
+        src, dst = sys.argv[2], sys.argv[3]
+        target = int(sys.argv[4]) if len(sys.argv) > 4 else 1080
+        info = probe_info(src)
+        started = time.time()
+        ok, why = upscale_file(src, dst, target, info["duration"],
+                              lambda p: print("progress", p, flush=True))
+        took = time.time() - started
+        if ok:
+            w, h, d = probe(dst)
+            print("OK", dst, os.path.getsize(dst), "bytes", quality_label(w, h),
+                  "%ds" % d, "in %.1fs" % took)
+        else:
+            print("FAILED", why)
+        return
     if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
         workdir = tempfile.mkdtemp(prefix="tgdl-")
         path, _err = download_best(sys.argv[2], workdir)
@@ -683,6 +1045,7 @@ def main():
         sys.exit("BOT_TOKEN is not set")
     BASE_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=up_worker, daemon=True).start()
     threading.Thread(target=sweep_shared, daemon=True).start()
     if PORT:
         run_webhook()
