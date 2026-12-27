@@ -57,6 +57,8 @@ PENDING = {}
 PENDING_LOCK = threading.Lock()
 UPMODE = {}                 # chat_id -> expiry: he tapped "علي جودة فيديو"
 UPPICK = {}                 # key -> (expiry, chat_id, user_id, media)
+UPFILES = {}                # key -> {"path", "expires", "name", "caption"}
+UPFILE_TTL = 6 * 3600
 UPMODE_LOCK = threading.Lock()
 INSPECTIONS = threading.BoundedSemaphore(3)
 CHOICE_TTL = 15 * 60
@@ -86,6 +88,10 @@ MSG = {
     "up_hint": "لو عايز أرفع جودة الفيديو ده: اضغط «علي جودة فيديو» الأول وبعدين ابعته.",
     "up_same": "الفيديو كان %s أصلاً، فمش كبّرت — نضّفت الوضوح بس.",
     "up_done": "دقة الفيديو: %s (كانت %s) • الحجم: %s",
+    "up_file_btn": ("لو عايز الملف زي ما هو بالظبط: تليجرام بيعيد ضغط الفيديو اللي فوق، "
+                    "والملف مش بيتضغط."),
+    "up_file_sent": "اتبعت كملف ✅",
+    "up_file_gone": "الملف ده انتهت صلاحيته. ابعت الفيديو تاني وأنا أعمله.",
     "up_honest": ("ده بيرفع الدقة والوضوح بس — مش بيرجع تفاصيل مش موجودة "
                   "في الفيديو الأصلي."),
 }
@@ -654,6 +660,81 @@ def choose_upscale(callback):
                                 "reply_markup": '{"inline_keyboard":[]}'})
 
 
+def _drop_upfile(key):
+    info = UPFILES.pop(key, None)
+    if info:
+        try:
+            os.remove(info["path"])
+        except OSError:
+            pass
+
+
+def keep_for_file(chat_id, path, name, caption):
+    """Park the finished file and offer it as a document with one button."""
+    key = secrets.token_urlsafe(12)
+    store = os.path.join(tempfile.gettempdir(), "tgupstore")
+    os.makedirs(store, exist_ok=True)
+    ext = os.path.splitext(name)[1] or ".mp4"
+    dest = os.path.join(store, key + ext)
+    try:
+        shutil.move(path, dest)
+    except OSError:
+        shutil.copy(path, dest)
+    now = time.time()
+    with UPMODE_LOCK:
+        for k in [k for k, v in UPFILES.items() if v["expires"] <= now]:
+            _drop_upfile(k)
+        if len(UPFILES) >= 64:
+            _drop_upfile(next(iter(UPFILES)))
+        UPFILES[key] = {"path": dest, "expires": now + UPFILE_TTL,
+                        "name": name, "caption": caption}
+    keyboard = {"inline_keyboard": [[{"text": "ابعته كملف", "callback_data": "f:" + key}]]}
+    reply(chat_id, MSG["up_file_btn"], keyboard)
+
+
+def send_as_file(callback):
+    msg = callback.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    cb_id = callback.get("id")
+    m = re.fullmatch(r"f:([A-Za-z0-9_-]{16})", callback.get("data") or "")
+    if not (m and cb_id and chat_id is not None):
+        return
+    if ALLOWED and str(chat_id) not in ALLOWED:
+        return
+    key = m[1]
+    answer = {"callback_query_id": cb_id}
+    with UPMODE_LOCK:
+        item = UPFILES.get(key)
+        if item and item["expires"] <= time.time():
+            _drop_upfile(key)
+            item = None
+        item = dict(item) if item else None
+    if not item or not os.path.exists(item["path"]):
+        answer["text"] = MSG["up_file_gone"]
+        api("answerCallbackQuery", answer)
+        return
+    answer["text"] = "ببعته كملف…"
+    api("answerCallbackQuery", answer)
+    try:
+        with open(item["path"], "rb") as f:
+            blob = f.read()
+        res = api("sendDocument", {"chat_id": chat_id, "caption": item["caption"]},
+                  files={"document": (item["name"], blob, "video/mp4")}, timeout=900)
+        if not res.get("ok"):
+            log("sendDocument failed", res.get("description"))
+            reply(chat_id, MSG["up_failed"])
+            return
+        log("sent as file", chat_id, item["name"], mb(len(blob)))
+    except Exception as e:
+        log("send_as_file error", e)
+        reply(chat_id, MSG["up_failed"])
+        return
+    if msg.get("message_id") is not None:
+        api("editMessageText", {"chat_id": chat_id, "message_id": msg["message_id"],
+                                "text": MSG["up_file_sent"],
+                                "reply_markup": '{"inline_keyboard":[]}'})
+
+
 def handle_upscale(chat_id, media, target, status_id=None):
     workdir = tempfile.mkdtemp(prefix="tgup-")
     status = status_id
@@ -710,14 +791,26 @@ def handle_upscale(chat_id, media, target, status_id=None):
         if out_size <= MAX_UPLOAD:
             with open(dst, "rb") as f:
                 blob = f.read()
-            res = api("sendDocument", {"chat_id": chat_id, "caption": caption},
-                      files={"document": ("video-%s.mp4" % after, blob, "video/mp4")},
+            name = "video-%s.mp4" % after
+            res = api("sendVideo", {"chat_id": chat_id, "caption": caption,
+                                    "width": str(w2 or 0), "height": str(h2 or 0),
+                                    "duration": str(int(_d or dur or 0)),
+                                    "supports_streaming": "true"},
+                      files={"video": (name, blob, "video/mp4")},
                       timeout=900)
             if res.get("ok"):
                 log("upscaled", chat_id, before, "->", after, mb(out_size))
+                keep_for_file(chat_id, dst, name, caption)
             else:
-                log("sendDocument failed", res.get("description"))
-                reply(chat_id, MSG["up_failed"])
+                log("sendVideo failed", res.get("description"))
+                res = api("sendDocument", {"chat_id": chat_id, "caption": caption},
+                          files={"document": (name, blob, "video/mp4")},
+                          timeout=900)
+                if res.get("ok"):
+                    log("upscaled as document", chat_id, before, "->", after, mb(out_size))
+                else:
+                    log("sendDocument failed", res.get("description"))
+                    reply(chat_id, MSG["up_failed"])
         else:
             link = serve_link(dst, "%s %s" % (after, mb(out_size)))
             if link:
@@ -764,6 +857,10 @@ def sweep_shared():
                     except OSError:
                         pass
                     log("link expired", tok)
+        with UPMODE_LOCK:
+            for k in [k for k, v in UPFILES.items() if v["expires"] < now]:
+                _drop_upfile(k)
+                log("stored file expired", k)
 
 
 # ----------------------------------------------------------------- handler ---
@@ -857,6 +954,8 @@ def on_update(update):
         cb = update["callback_query"]
         if (cb.get("data") or "").startswith("u:"):
             choose_upscale(cb)
+        elif (cb.get("data") or "").startswith("f:"):
+            send_as_file(cb)
         else:
             choose_quality(cb)
         return
